@@ -22,10 +22,12 @@ fn main() {
                     app::recover(&u.path());
                 }
             }
+            let media_base = dublix_lib::media_http::start(&base).unwrap_or_default();
             a.manage(AppState {
                 secrets: dublix_lib::auth::Secrets::new(&base),
                 base,
                 running: std::sync::Mutex::new(None),
+                media_base,
             });
             Ok(())
         })

@@ -19,6 +19,7 @@ pub struct AppState {
     pub base: PathBuf,
     pub secrets: Secrets,
     pub running: Mutex<Option<(String, Arc<AtomicBool>)>>,
+    pub media_base: String,
 }
 
 type R<T> = Result<T, String>;
@@ -158,8 +159,8 @@ pub async fn logout(st: State<'_, AppState>) -> R<()> {
 }
 
 #[tauri::command]
-pub fn app_info() -> Value {
-    json!({"bot_url": config::BOT_URL, "version": env!("CARGO_PKG_VERSION")})
+pub fn app_info(st: State<'_, AppState>) -> Value {
+    json!({"bot_url": config::BOT_URL, "version": env!("CARGO_PKG_VERSION"), "media_base": st.media_base})
 }
 
 // ------------------------------------------------------------ modellar (Sozlamalar -> Modellar)
@@ -830,7 +831,7 @@ mod tests {
     }
 
     fn state(dir: &std::path::Path) -> AppState {
-        AppState { base: dir.to_path_buf(), secrets: Secrets::new(dir), running: Mutex::new(None) }
+        AppState { base: dir.to_path_buf(), secrets: Secrets::new(dir), running: Mutex::new(None), media_base: String::new() }
     }
 
     #[test]

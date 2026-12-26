@@ -10,6 +10,7 @@ pub mod langs;
 pub mod localmodels;
 pub mod manual;
 pub mod media;
+pub mod media_http;
 pub mod mixdown;
 pub mod models;
 pub mod net;

@@ -2,7 +2,7 @@ import { DICT } from "./i18n.js";
 
 const T = window.__TAURI__;
 const invoke = (cmd, args) => T.core.invoke(cmd, args);
-const fileSrc = (p) => T.core.convertFileSrc(p);
+const fileSrc = (p) => (S.info && S.info.media_base) ? `${S.info.media_base}?p=${encodeURIComponent(p)}` : T.core.convertFileSrc(p);
 
 // ------------------------------------------------------------------ holat
 const S = {
@@ -753,7 +753,7 @@ function resultCard(path, title, id) {
       h("button", { class: "btn sm primary", onclick: async () => {
         try { if (await invoke("save_file", { from: path })) toast(t("saved")); } catch (x) { toast(errText(x), true); }
       } }, t("save_as"))),
-    h("video", { src: fileSrc(path), controls: true }),
+    h("video", { src: fileSrc(path), controls: true, preload: "metadata" }),
     id && subBox);
 }
 
