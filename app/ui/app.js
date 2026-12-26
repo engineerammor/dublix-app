@@ -17,8 +17,9 @@ const S = {
     vc: ["seed-vc", "chatterbox-vc"].includes(localStorage.getItem("vc")) ? "seed-vc" : "none",
     diarize: localStorage.getItem("diarize") === "1", speakersN: Number(localStorage.getItem("speakersN") || 0),
     // qo'lda audio turi: "single" (bitta ovoz) | "split" (har gapiruvchiga alohida audio) | "clone" (bitta ovoz + klon)
-    upMode: ["single", "split", "clone"].includes(localStorage.getItem("upMode")) ? localStorage.getItem("upMode") : "single" },
-  live: {}, running: null,
+    upMode: ["single", "split", "clone"].includes(localStorage.getItem("upMode")) ? localStorage.getItem("upMode") : "single",
+    batchPrep: localStorage.getItem("batchPrep") === "1" },
+  live: {}, running: null, batchPart: {},
 };
 const t = (k) => (DICT[S.lang] && DICT[S.lang][k]) || DICT.en[k] || k;
 const errText = (e) => {
@@ -415,6 +416,11 @@ function newPage() {
   const bgSeg = h("div", { class: "seg", style: "margin:0" }, [[true, "keep_bg_yes"], [false, "keep_bg_no"]].map(([v, l]) =>
     h("button", { class: d.keepBg === v ? "on" : "", onclick: (e) => { d.keepBg = v; localStorage.setItem("keepBg", v ? "1" : "0"); [...bgSeg.children].forEach((b) => b.classList.remove("on")); e.target.classList.add("on"); drawOpts(); } }, t(l))));
 
+  // ishlash rejimi (1-rejim: navbatma-navbat | 2-rejim: avval barcha partlar)
+  const prepDesc = h("p", { class: "desc", style: "margin:6px 0 0" }, t(d.batchPrep ? "prep_batch_d" : "prep_seq_d"));
+  const prepSeg = h("div", { class: "seg", style: "margin:0" }, [[false, "prep_seq"], [true, "prep_batch"]].map(([v, l]) =>
+    h("button", { class: d.batchPrep === v ? "on" : "", onclick: (e) => { d.batchPrep = v; localStorage.setItem("batchPrep", v ? "1" : "0"); [...prepSeg.children].forEach((b) => b.classList.remove("on")); e.target.classList.add("on"); prepDesc.textContent = t(v ? "prep_batch_d" : "prep_seq_d"); } }, t(l))));
+
   const startBtn = h("button", { class: "btn primary lg", onclick: start }, t("start"));
   async function start() {
     if (d.kind === "file" ? !d.file : !d.url) return toast(t("select_source"), true);
@@ -426,7 +432,7 @@ function newPage() {
     try {
       const p = await invoke("create_project", { name: d.name, sourceKind: d.kind, source: d.kind === "file" ? d.file : d.url,
         targetLang: d.lang, keepBackground: d.keepBg, tts: d.tts, vc: effVc(d), diarize: d.diarize, speakersN: d.speakersN,
-        uploadSplit: d.tts === "upload" && d.upMode === "split" });
+        uploadSplit: d.tts === "upload" && d.upMode === "split", batchPrep: d.batchPrep });
       try { await invoke("start_project", { id: p.id }); }
       catch (x) { handleStartError(x); go("project", p.id); return; }
       S.draft = { ...d, file: null, url: "", name: "" };
@@ -445,6 +451,8 @@ function newPage() {
     h("div", { class: "card" }, h("h3", { style: "margin-bottom:14px" }, t("dub_settings")), opts),
     h("div", { class: "card" }, h("div", { class: "row" },
       h("div", { class: "grow" }, h("h3", {}, t("keep_bg_q")), h("p", { class: "desc", style: "margin:0" }, t("keep_bg_why"))), bgSeg)),
+    h("div", { class: "card" }, h("div", { class: "row wrap" },
+      h("h3", { class: "grow" }, t("prep_mode")), prepSeg), prepDesc),
     h("div", { class: "sticky-foot" }, estBox, startBtn)].filter(Boolean));
   return wrap;
 }
@@ -507,44 +515,117 @@ function waitingCard(p, redraw) {
       } }, t("continue"))));
     return box;
   }
-  if (w.kind === "translation" || w.kind === "audio") {
-    const partN = (w.part || 0) + 1;
-    const total = (p.parts || []).length;
+  if (w.kind === "translation" || w.kind === "audio" || w.kind === "batch") {
+    const isBatch = w.kind === "batch";
     const manualMode = p.tts === "upload";
-    box.append(h("div", { class: "row" }, h("span", { class: "badge running" }, `${t("part")} ${partN} / ${total}`),
-      manualMode ? h("div", { class: "steps-mini grow" }, h("span", { class: w.kind === "translation" ? "on" : "done" }, "1. " + t("w_tr_short")), h("span", { class: w.kind === "audio" ? "on" : "" }, "2. " + t("w_audio_short")))
-        : h("div", { class: "grow muted small" }, t("w_tr_auto_note"))));
+    const st = isBatch ? (S.batchPart[p.id] = S.batchPart[p.id] || { part: null, tab: null }) : null;
+    if (!isBatch) {
+      const partN = (w.part || 0) + 1;
+      const total = (p.parts || []).length;
+      box.append(h("div", { class: "row" }, h("span", { class: "badge running" }, `${t("part")} ${partN} / ${total}`),
+        manualMode ? h("div", { class: "steps-mini grow" }, h("span", { class: w.kind === "translation" ? "on" : "done" }, "1. " + t("w_tr_short")), h("span", { class: w.kind === "audio" ? "on" : "" }, "2. " + t("w_audio_short")))
+          : h("div", { class: "grow muted small" }, t("w_tr_auto_note"))));
+    }
     const body = h("div", {}, h("div", { class: "row muted" }, h("div", { class: "spin" }), "…"));
     box.append(body);
-    invoke("manual_info", { id: p.id }).then((info) => {
-      if (!info) return;
-      if (info.kind === "translation") {
-        const paste = h("textarea", { class: "input mono", rows: 8, placeholder: t("paste_ph") });
-        const err = h("div", { class: "err" });
-        body.replaceChildren(
-          h("h3", { style: "margin-top:14px" }, manualMode ? t("w_tr_t") : t("w_tr_short")), h("p", { class: "desc" }, t("w_tr_d").replace("{n}", info.count)),
-          copyBlock(info.prompt, 9),
-          linkBtns([["ChatGPT", "https://chatgpt.com/"], ["Gemini", "https://gemini.google.com/app"], ["DeepSeek", "https://chat.deepseek.com/"], ["Claude", "https://claude.ai/new"]]),
-          h("h3", { style: "margin-top:20px" }, t("w_tr_paste")), paste, err,
-          h("div", { class: "row", style: "justify-content:flex-end;margin-top:12px" }, h("button", { class: "btn primary", onclick: async () => {
-            err.textContent = "";
-            try { await invoke("submit_translation", { id: p.id, part: info.part, text: paste.value }); if (manualMode) redraw(); else await resume(); }
-            catch (x) { err.textContent = errText(x); }
-          } }, t("check_continue"))));
-      } else if (info.by_speaker && info.by_speaker.length) {
-        // har bir gapiruvchiga alohida audio: o'z matni, asl ovozidan namuna, o'z fayli
-        S.onDropAudio = null;
-        const spName = (sp) => { const i = (p.speakers || []).findIndex((x) => x.id === sp); return `${t("speaker")} ${i >= 0 ? i + 1 : sp}`; };
-        const upload = async (sp, path) => {
-          try {
-            const ready = await invoke("submit_audio", { id: p.id, part: info.part, path, speaker: sp });
-            if (ready) await resume(); else redraw();
-          } catch (x) { toast(errText(x), true); }
+    const loadManual = (partIdx, tabOverride) => {
+      if (isBatch) {
+        if (partIdx != null) st.part = partIdx;
+        if (tabOverride !== undefined) st.tab = tabOverride;
+      }
+      S.onDropAudio = null;
+      invoke("manual_info", isBatch ? { id: p.id, part: st.part } : { id: p.id }).then((info) => {
+        if (!info) return;
+        const parts = info.parts || [];
+        let mode = info.kind;
+        let prefix = [], suffix = [], cur = {};
+        let nextPending = (afterIdx) => afterIdx;
+        if (isBatch) {
+          st.part = info.part;
+          const readyCount = parts.filter((x) => x.translated && x.audio_ready).length;
+          const allReady = parts.length > 0 && readyCount === parts.length;
+          cur = parts[info.part] || {};
+          mode = !manualMode ? "translation" : st.tab ? st.tab : (cur.translated && !cur.audio_ready) ? "audio" : "translation";
+          nextPending = (afterIdx) => {
+            const nxt = parts.find((x) => x.part > afterIdx && (!x.translated || !x.audio_ready))
+              || parts.find((x) => x.part !== afterIdx && (!x.translated || !x.audio_ready));
+            return nxt ? nxt.part : afterIdx;
+          };
+          prefix = [
+            h("div", { class: "row wrap", style: "margin-bottom:8px" },
+              h("h3", { class: "grow" }, t("w_batch_t")),
+              h("span", { class: "badge " + (allReady ? "done" : "running") }, t("w_batch_count").replace("{a}", readyCount).replace("{n}", parts.length))),
+            h("p", { class: "desc" }, manualMode ? t("w_batch_d_up") : t("w_batch_d")),
+            h("div", { class: "batch-tabs" }, parts.map((pt) => {
+              const ok = pt.translated && pt.audio_ready;
+              const half = manualMode && pt.translated && !pt.audio_ready;
+              return h("button", {
+                class: "batch-tab" + (pt.part === info.part ? " on" : "") + (ok ? " ok" : half ? " half" : ""),
+                onclick: () => loadManual(pt.part, null),
+              }, `${t("part")} ${pt.part + 1}`, ok ? " ✓" : half ? " · 1/2" : "");
+            })),
+            manualMode ? h("div", { class: "row wrap", style: "margin:14px 0 6px" },
+              h("div", { class: "seg", style: "margin:0" },
+                h("button", { class: mode === "translation" ? "on" : "", onclick: () => loadManual(info.part, "translation") }, "1. " + t("w_tr_short") + (cur.translated ? " ✓" : "")),
+                h("button", { class: mode === "audio" ? "on" : "", disabled: !cur.translated, onclick: () => loadManual(info.part, "audio") }, "2. " + t("w_audio_short") + (cur.audio_ready ? " ✓" : ""))),
+              h("span", { class: "muted small" }, `${fmtTime(cur.start_ms || 0)} – ${fmtTime(cur.end_ms || 0)}`))
+              : h("div", { class: "row wrap", style: "margin:14px 0 6px" },
+                h("b", {}, `${t("part")} ${info.part + 1}`),
+                h("span", { class: "muted small" }, `${fmtTime(cur.start_ms || 0)} – ${fmtTime(cur.end_ms || 0)}`),
+                cur.translated && h("span", { class: "badge done" }, "✓ " + t("w_tr_saved"))),
+          ];
+          suffix = [
+            h("div", { class: "row wrap", style: "justify-content:space-between;margin-top:18px;padding-top:14px;border-top:1px solid var(--line)" },
+              h("span", { class: "muted small" }, allReady ? t("w_batch_ready") : t("w_batch_wait")),
+              h("button", { class: "btn primary lg", disabled: !allReady, onclick: resume }, t("w_batch_start"))),
+          ];
+        }
+        const afterTr = async () => {
+          if (isBatch) {
+            toast(`✓ ${t("part")} ${info.part + 1} · ${t("w_tr_short")}`);
+            if (manualMode) loadManual(info.part, "audio");
+            else loadManual(nextPending(info.part), null);
+          } else if (manualMode) redraw();
+          else await resume();
         };
-        const done = info.by_speaker.filter((b) => b.uploaded).length;
-        body.replaceChildren(
-          h("h3", { style: "margin-top:14px" }, t("w_audio_split_t")),
-          h("p", { class: "desc" }, t("w_audio_split_d").replace("{n}", info.by_speaker.length)),
+        const afterAudio = async (ready) => {
+          if (isBatch) {
+            toast(`✓ ${t("part")} ${info.part + 1} · ${t("uploaded")}`);
+            if (ready) loadManual(nextPending(info.part), null);
+            else loadManual(info.part, "audio");
+          } else if (ready) await resume();
+          else redraw();
+        };
+        if (mode === "translation") {
+          const paste = h("textarea", { class: "input mono", rows: isBatch ? 7 : 8, placeholder: t("paste_ph") });
+          const err = h("div", { class: "err" });
+          body.replaceChildren(...[
+            ...prefix,
+            !isBatch && h("h3", { style: "margin-top:14px" }, manualMode ? t("w_tr_t") : t("w_tr_short")), h("p", { class: "desc" }, t("w_tr_d").replace("{n}", info.count)),
+            copyBlock(info.prompt, isBatch ? 8 : 9),
+          linkBtns([["ChatGPT", "https://chatgpt.com/"], ["Gemini", "https://gemini.google.com/app"], ["DeepSeek", "https://chat.deepseek.com/"], ["Claude", "https://claude.ai/new"]]),
+            h("h3", { style: "margin-top:18px" }, (isBatch && cur.translated) ? t("w_tr_replace") : t("w_tr_paste")), paste, err,
+            h("div", { class: "row", style: "justify-content:flex-end;margin-top:12px" }, h("button", { class: "btn primary", onclick: async () => {
+              err.textContent = "";
+              try { await invoke("submit_translation", { id: p.id, part: info.part, text: paste.value }); await afterTr(); }
+              catch (x) { err.textContent = errText(x); }
+            } }, isBatch ? t("save_part") : t("check_continue"))),
+            ...suffix].filter(Boolean));
+        } else if (info.by_speaker && info.by_speaker.length) {
+          // har bir gapiruvchiga alohida audio: o'z matni, asl ovozidan namuna, o'z fayli
+          S.onDropAudio = null;
+          const spName = (sp) => { const i = (p.speakers || []).findIndex((x) => x.id === sp); return `${t("speaker")} ${i >= 0 ? i + 1 : sp}`; };
+          const upload = async (sp, path) => {
+            try {
+              const ready = await invoke("submit_audio", { id: p.id, part: info.part, path, speaker: sp });
+              await afterAudio(ready);
+            } catch (x) { toast(errText(x), true); }
+          };
+          const done = info.by_speaker.filter((b) => b.uploaded).length;
+          body.replaceChildren(...[
+            ...prefix,
+            !isBatch && h("h3", { style: "margin-top:14px" }, t("w_audio_split_t")),
+            h("p", { class: "desc" }, t("w_audio_split_d").replace("{n}", info.by_speaker.length)),
           linkBtns([["Google AI Studio (Gemini 3.8 Flash TTS)", "https://aistudio.google.com/generate-speech"], ["ElevenLabs v4", "https://elevenlabs.io/app/speech-synthesis/text-to-speech"]]),
           h("p", { class: "hint", style: "margin:10px 0 14px" }, t("audio_hint")),
           ...info.by_speaker.map((b) => h("div", { class: "card", style: "margin-bottom:12px" },
@@ -557,23 +638,29 @@ function waitingCard(p, redraw) {
               h("button", { class: "btn " + (b.uploaded ? "" : "primary"), onclick: async () => {
                 try { const f = await invoke("pick_file", { kind: "audio" }); if (f) upload(b.speaker, f); } catch (x) { toast(errText(x), true); }
               } }, svg(I.upload, 16), " ", b.uploaded ? t("replace_audio") : t("pick_audio"))))),
-          h("div", { class: "muted small" }, t("uploaded_count").replace("{a}", done).replace("{n}", info.by_speaker.length)));
-      } else {
-        const submitAudio = async (path) => {
-          try { await invoke("submit_audio", { id: p.id, part: info.part, path, speaker: null }); S.onDropAudio = null; await resume(); }
-          catch (x) { toast(errText(x), true); }
-        };
-        S.onDropAudio = submitAudio;
-        body.replaceChildren(
-          h("h3", { style: "margin-top:14px" }, t("w_audio_t")), h("p", { class: "desc" }, t("w_audio_d")),
-          info.sample ? h("div", { class: "row small muted", style: "margin-bottom:10px" }, t("original_voice_hint"), playButton("sample:manual", async () => info.sample)) : "",
-          copyBlock(info.tts_text || "", 8),
+            h("div", { class: "muted small" }, t("uploaded_count").replace("{a}", done).replace("{n}", info.by_speaker.length)),
+            ...suffix].filter(Boolean));
+        } else {
+          const submitAudio = async (path) => {
+            try { await invoke("submit_audio", { id: p.id, part: info.part, path, speaker: null }); S.onDropAudio = null; await afterAudio(true); }
+            catch (x) { toast(errText(x), true); }
+          };
+          S.onDropAudio = submitAudio;
+          body.replaceChildren(...[
+            ...prefix,
+            !isBatch && h("h3", { style: "margin-top:14px" }, t("w_audio_t")), h("p", { class: "desc" }, t("w_audio_d")),
+            (isBatch && cur.audio_ready) && h("div", { class: "badge done", style: "margin-bottom:10px" }, "✓ " + t("w_audio_saved")),
+            info.sample ? h("div", { class: "row small muted", style: "margin-bottom:10px" }, t("original_voice_hint"), playButton("sample:manual", async () => info.sample)) : "",
+            copyBlock(info.tts_text || "", isBatch ? 7 : 8),
           linkBtns([["Google AI Studio (Gemini 3.8 Flash TTS)", "https://aistudio.google.com/generate-speech"], ["ElevenLabs v4", "https://elevenlabs.io/app/speech-synthesis/text-to-speech"]]),
-          h("p", { class: "hint", style: "margin:10px 0 0" }, t("audio_hint")),
-          h("div", { class: "drop", id: "drop", style: "margin-top:16px", onclick: async () => { try { const f = await invoke("pick_file", { kind: "audio" }); if (f) submitAudio(f); } catch (x) { toast(errText(x), true); } } },
-            h("div", { class: "ic" }, svg(I.upload, 22)), h("b", {}, t("drop_audio")), h("span", { class: "hint" }, "MP3, WAV, M4A, OGG…")));
-      }
-    }).catch((x) => body.replaceChildren(h("div", { class: "err" }, errText(x))));
+            h("p", { class: "hint", style: "margin:10px 0 0" }, t("audio_hint")),
+            h("div", { class: "drop", id: "drop", style: "margin-top:16px", onclick: async () => { try { const f = await invoke("pick_file", { kind: "audio" }); if (f) submitAudio(f); } catch (x) { toast(errText(x), true); } } },
+              h("div", { class: "ic" }, svg(I.upload, 22)), h("b", {}, (isBatch && cur.audio_ready) ? t("replace_audio") : t("drop_audio")), h("span", { class: "hint" }, "MP3, WAV, M4A, OGG…")),
+            ...suffix].filter(Boolean));
+        }
+      }).catch((x) => body.replaceChildren(h("div", { class: "err" }, errText(x))));
+    };
+    loadManual(st ? st.part : null, st ? st.tab : null);
     return box;
   }
   return null;

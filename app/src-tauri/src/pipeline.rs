@@ -266,6 +266,27 @@ pub async fn run(ctx: &Ctx, id: &str) -> Result<()> {
         sep = None; // xotira bo'shasin (keyin TTS modeli yuklanadi)
     }
 
+    // ---------- 2d. Rejim 2: avval barcha partlarning tarjimasi (va kerak bo'lsa audiosi) ----------
+    if p.batch_prep {
+        let mut need_batch = false;
+        for (i, _) in plans.iter().enumerate() {
+            let out = dir.join(format!("part_{:02}.mp4", i + 1));
+            if p.parts[i].status == Status::Done && out.exists() {
+                continue;
+            }
+            let d = work.join(format!("p{:02}", i + 1));
+            let has_tr = d.join("translated.srt").exists();
+            let has_aud = p.tts != "upload" || manual_audio_ready(&p, &d);
+            if !has_tr || !has_aud {
+                need_batch = true;
+                break;
+            }
+        }
+        if need_batch {
+            return Err(wait_for(ctx, &mut p, "batch", None));
+        }
+    }
+
     // ---------- 3. Har bir part navbat bilan ----------
     let n = plans.len();
     for (i, plan) in plans.iter().enumerate() {
@@ -838,7 +859,7 @@ async fn tts_clips(ctx: &Ctx, p: &Project, segs: &[srt::Seg], work: &Path, prog:
                 let (pcm2, cuts2) = cut_audio(ctx, p, segs, &idxs, &out, work, &format!("vc_{bi}")).await?;
                 for (pos, &k) in idxs.iter().enumerate() {
                     if let Some((a, b)) = cuts2[pos] {
-                        clips[k] = trim_silence(&pcm2[a..b]);
+                        clips[k] = pcm2[a..b].to_vec();
                     } // kesib bo'lmasa — o'zgartirilmagan bo'lagi qoladi
                 }
             }
@@ -890,7 +911,7 @@ async fn tts_clips(ctx: &Ctx, p: &Project, segs: &[srt::Seg], work: &Path, prog:
         let (pcm, cuts) = cut_audio(ctx, p, segs, idxs, &made[ji], work, &format!("tts_{ji}")).await?;
         for (pos, &k) in idxs.iter().enumerate() {
             match cuts[pos] {
-                Some((a, b)) => clips[k] = trim_silence(&pcm[a..b]),
+                Some((a, b)) => clips[k] = pcm[a..b].to_vec(),
                 None => {
                     // kesib bo'lmadi: shu segmentni alohida yaratamiz
                     let one = work.join(format!("tts_{ji}_{pos}.audio"));
@@ -965,7 +986,7 @@ async fn cut_audio(
     ctx.check()?;
     let t = ctx.eng.transcribe(&flac, Some(&p.target_lang), None, |_| {}).await?;
     let texts: Vec<String> = idxs.iter().map(|&k| segs[k].text.clone()).collect();
-    let ms = align::snap_to_silence(&align::cut_points(&t.words, &texts, audio_ms), &pcm, mixdown::SAMPLE_RATE);
+    let ms = align::cut_points(&t.words, &texts, audio_ms);
     let cuts = ms
         .into_iter()
         .map(|c| c.map(|(a, b)| (mixdown::ms_to_samples(a).min(pcm.len()), mixdown::ms_to_samples(b).min(pcm.len()))))
@@ -979,7 +1000,7 @@ fn fill_with_gaps(clips: &mut [Vec<f32>], idxs: &[usize], cuts: &[Option<(usize,
     let mut pos = 0;
     while pos < idxs.len() {
         if let Some((a, b)) = cuts[pos] {
-            clips[idxs[pos]] = trim_silence(&pcm[a..b]);
+            clips[idxs[pos]] = pcm[a..b].to_vec();
             pos += 1;
             continue;
         }
@@ -1039,7 +1060,7 @@ fn trim_silence(x: &[f32]) -> Vec<f32> {
 }
 
 fn fade(x: &mut [f32]) {
-    let n = mixdown::ms_to_samples(12).min(x.len() / 2);
+    let n = mixdown::ms_to_samples(8).min(x.len() / 2);
     for i in 0..n {
         let g = i as f32 / n as f32;
         x[i] *= g;
@@ -1049,7 +1070,7 @@ fn fade(x: &mut [f32]) {
 }
 
 fn fade_out(x: &mut [f32]) {
-    let n = mixdown::ms_to_samples(12).min(x.len());
+    let n = mixdown::ms_to_samples(8).min(x.len());
     for i in 0..n {
         let g = i as f32 / n as f32;
         let j = x.len() - 1 - i;

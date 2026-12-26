@@ -383,7 +383,8 @@ pub fn get_project(st: State<'_, AppState>, id: String) -> R<Project> {
 #[allow(clippy::too_many_arguments)]
 pub fn create_project(st: State<'_, AppState>, name: String, source_kind: String, source: String,
                       target_lang: String, keep_background: Option<bool>, tts: Option<String>, vc: Option<String>,
-                      diarize: Option<bool>, speakers_n: Option<u32>, upload_split: Option<bool>) -> R<Project> {
+                      diarize: Option<bool>, speakers_n: Option<u32>, upload_split: Option<bool>,
+                      batch_prep: Option<bool>) -> R<Project> {
     let ub = user_base(&st)?;
     if langs::get(&target_lang).is_none() {
         return Err("BAD_LANG".into());
@@ -424,6 +425,7 @@ pub fn create_project(st: State<'_, AppState>, name: String, source_kind: String
         error: None, parts: vec![], output: None, stt: "local".into(), translator: "manual".into(), tts,
         diarize: diarize.unwrap_or(false), speakers_n: speakers_n.unwrap_or(0).min(20), vc,
         upload_split: upload_split.unwrap_or(false),
+        batch_prep: batch_prep.unwrap_or(false),
     };
     project::save(&ub, &p).map_err(e)?;
     Ok(p)
@@ -590,16 +592,48 @@ pub fn recover(base: &std::path::Path) {
 // ------------------------------------------------------------ tarjima va ovoz (foydalanuvchidan)
 /// Kutilayotgan part uchun tarjima prompti va (tarjima bo'lsa) TTS matni.
 #[tauri::command]
-pub fn manual_info(st: State<'_, AppState>, id: String) -> R<Value> {
+pub fn manual_info(st: State<'_, AppState>, id: String, part: Option<usize>) -> R<Value> {
     let ub = user_base(&st)?;
     let p = project::load(&ub, &id).map_err(e)?;
     let Some(w) = p.waiting.clone() else { return Ok(json!(null)) };
     let sample = p.speakers.first().and_then(|s| s.sample.clone());
-    let Some(part) = w.part else { return Ok(json!({"kind": w.kind, "sample": sample})) };
+    let mut parts_status: Option<Vec<Value>> = None;
+    let active_part = if w.kind == "batch" {
+        let mut list = Vec::with_capacity(p.parts.len());
+        let mut first_pending: Option<usize> = None;
+        for (i, pt) in p.parts.iter().enumerate() {
+            let d = pipeline::part_dir(&ub, &id, i);
+            let done = pt.status == Status::Done;
+            let has_tr = done || d.join("translated.srt").exists();
+            let has_aud = done || p.tts != "upload" || pipeline::manual_audio_ready(&p, &d);
+            if !done && (!has_tr || !has_aud) && first_pending.is_none() {
+                first_pending = Some(i);
+            }
+            list.push(json!({
+                "part": i,
+                "start_ms": pt.start_ms,
+                "end_ms": pt.end_ms,
+                "translated": has_tr,
+                "audio_ready": has_aud,
+                "done": done,
+            }));
+        }
+        parts_status = Some(list);
+        part.filter(|&i| i < p.parts.len()).or(first_pending).or_else(|| (!p.parts.is_empty()).then_some(0))
+    } else {
+        part.or(w.part)
+    };
+    let Some(part) = active_part else { return Ok(json!({"kind": w.kind, "sample": sample, "parts": parts_status})) };
     let segs = pipeline::part_segments(&ub, &id, part).map_err(e)?;
-    let mut out = json!({"kind": w.kind, "part": part, "count": segs.len(), "sample": sample, "tts": p.tts,
-                         "prompt": manual::translation_prompt(&p.target_lang, &segs)});
     let d = pipeline::part_dir(&ub, &id, part);
+    let has_tr = d.join("translated.srt").exists();
+    let has_aud = p.tts != "upload" || pipeline::manual_audio_ready(&p, &d);
+    let mut out = json!({"kind": w.kind, "part": part, "count": segs.len(), "sample": sample, "tts": p.tts,
+                         "translated": has_tr, "audio_ready": has_aud,
+                         "prompt": manual::translation_prompt(&p.target_lang, &segs)});
+    if let Some(list) = parts_status {
+        out["parts"] = json!(list);
+    }
     if let Some(tsegs) = pipeline::translated_with_speakers(&d) {
         out["tts_text"] = json!(manual::tts_text(&tsegs));
         if p.upload_per_speaker() {
@@ -634,7 +668,10 @@ pub fn submit_translation(st: State<'_, AppState>, id: String, part: usize, text
     std::fs::write(d.join("translated.srt"), crate::srt::format(&tr)).map_err(e)?;
     let _ = std::fs::remove_file(d.join("clips.json"));
     let mut p = project::load(&ub, &id).map_err(e)?;
-    if p.tts == "upload" {
+    if p.batch_prep && p.waiting.as_ref().map(|w| w.kind.as_str()) == Some("batch") {
+        p.waiting = Some(project::Waiting { kind: "batch".into(), part: None });
+        p.stage = "wait_batch".into();
+    } else if p.tts == "upload" {
         // ovozni foydalanuvchi o'zi yuklaydi
         p.waiting = Some(project::Waiting { kind: "audio".into(), part: Some(part) });
         p.stage = "wait_audio".into();

@@ -17,8 +17,8 @@ pub struct Word {
     pub speaker: Option<String>,
 }
 
-pub const PAD_BEFORE_MS: i64 = 80;
-pub const PAD_AFTER_MS: i64 = 100;
+pub const PAD_BEFORE_MS: i64 = 0;
+pub const PAD_AFTER_MS: i64 = 0;
 const SIMILAR: f64 = 0.6;
 
 /// Kichik harf, apostroflar `'` ga, `'` dan boshqa tinish belgilari olib tashlanadi.
@@ -378,17 +378,17 @@ mod tests {
         let words = [w("Salom", 100, 500), w("dunyo", 550, 900), w("Qalaysiz", 1500, 2100), w("do'stim", 2150, 2600)];
         let segs = vec!["Salom dunyo.".to_string(), "Qalaysiz, do‘stim?".to_string()];
         let c = cut_points(&words, &segs, 3000);
-        assert_eq!(c[0], Some((20, 1000)));      // 100-80 ; min(900+100, (900+1500)/2=1200)
-        assert_eq!(c[1], Some((1420, 2700)));    // max(1500-80, 1200) ; min(2600+100, 3000)
+        assert_eq!(c[0], Some((100, 900)));
+        assert_eq!(c[1], Some((1500, 2600)));
     }
 
     #[test]
     fn close_sentences_split_at_midpoint() {
-        // gaplar orasida atigi 60 ms: chegara aynan o'rtada, hech qaysi so'z ichiga tushmaydi
+        // gaplar orasida atigi 60 ms: aniq so'z vaqti saqlanadi, ustma-ust tushmaydi
         let words = [w("bir", 0, 400), w("ikki", 460, 900)];
         let c = cut_points(&words, &["bir".into(), "ikki".into()], 1000);
-        assert_eq!(c[0].unwrap().1, 430);
-        assert_eq!(c[1].unwrap().0, 430);
+        assert_eq!(c[0], Some((0, 400)));
+        assert_eq!(c[1], Some((460, 900)));
     }
 
     #[test]
@@ -404,9 +404,9 @@ mod tests {
         let (a0, b0) = c[0].unwrap();
         let (a1, b1) = c[1].unwrap();
         assert_eq!(a0, 0);
-        assert!(b0 >= 1500 && b0 <= 1920, "1-gap oxiri: {b0}");   // "sugorasan" to'liq, "Sevgi" ga tegmaydi
-        assert!(a1 >= 1700 && a1 <= 1920, "2-gap boshi: {a1}");
-        assert_eq!(b1, 3400);
+        assert!(b0 >= 1500 && b0 <= 2000, "1-gap oxiri: {b0}");   // "sugorasan" to'liq, "Sevgi" ga tegmaydi
+        assert!(a1 >= b0 && a1 <= 2000, "2-gap boshi: {a1}");
+        assert_eq!(b1, 3300);
     }
 
     #[test]

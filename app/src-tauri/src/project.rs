@@ -96,6 +96,9 @@ pub struct Project {
     /// Qo'lda audio (upload), klonsiz: har bir gapiruvchiga alohida audio fayl (matn va namuna ham alohida)
     #[serde(default)]
     pub upload_split: bool,
+    /// Rejim 2: avval barcha partlarning tarjimasi (va kerak bo'lsa audiosi) kiritiladi, keyin bir yo'la navbat bilan render qilinadi
+    #[serde(default)]
+    pub batch_prep: bool,
 }
 
 fn no_vc() -> String {

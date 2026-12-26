@@ -177,7 +177,7 @@ pub async fn video_piece(input: &Path, out: &Path, start_ms: i64, src_len_ms: i6
     let fr = frames.max(1).to_string();
     ffmpeg(&["-ss", &secs(start_ms), "-i", p(input), "-t", &secs(out_ms + 500), "-an", "-sn", "-dn",
              "-vf", &vf, "-frames:v", &fr, "-r", &rate,
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-video_track_timescale", "90000", p(out)]).await
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-bf", "0", "-video_track_timescale", "90000", p(out)]).await
 }
 
 /// Faqat audio bo'lgan manba uchun: qora fon video.
@@ -185,7 +185,7 @@ pub async fn black_piece(out: &Path, out_ms: i64, fps: f64, frames: u64) -> Resu
     let (rate, _) = exact_fps(fps);
     let src = format!("color=c=black:s=1280x720:r={rate}:d={}", secs(out_ms + 1000));
     ffmpeg(&["-f", "lavfi", "-i", &src, "-frames:v", &frames.max(1).to_string(), "-c:v", "libx264", "-preset", "veryfast",
-             "-crf", "28", "-pix_fmt", "yuv420p", "-video_track_timescale", "90000", p(out)]).await
+             "-crf", "28", "-bf", "0", "-pix_fmt", "yuv420p", "-video_track_timescale", "90000", p(out)]).await
 }
 
 fn concat_list(files: &[PathBuf], list: &Path) -> Result<()> {
