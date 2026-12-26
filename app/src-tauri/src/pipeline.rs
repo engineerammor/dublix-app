@@ -191,16 +191,30 @@ pub async fn run(ctx: &Ctx, id: &str) -> Result<()> {
         srt::parse(&std::fs::read_to_string(&full_srt)?)
     } else {
         // Whisper musiqa/shovqinni emas, faqat inson ovozini eshitsin: avval vokal ajratiladi
-        let mp3 = clean_voice_for_stt(ctx, &mut p, &media_path, info.duration_ms, &work).await?;
+        let (stt_audio, vocals_wav) = clean_voice_for_stt(ctx, &mut p, &media_path, info.duration_ms, &work).await?;
         ctx.check()?;
         ctx.update(&mut p, "transcribe", 0.12);
         let (emit, pid) = (ctx.emit.clone(), p.id.clone());
         let speakers = p.diarize.then_some(p.speakers_n);
-        let t = ctx.eng.transcribe(&mp3, None, speakers, move |x| {
+        let t = ctx.eng.transcribe(&stt_audio, None, speakers, move |x| {
             emit(json!({"id": pid, "stage": "transcribe", "progress": 0.12 + 0.03 * x}));
         }).await?;
         p.source_lang = t.language.clone();
-        let segs = models::words_to_segments(&t.words);
+        let mut segs = models::words_to_segments(&t.words);
+        // Asl segmentlar boshlanish/tugashini toza vokal to'lqiniga aniq taqaymiz (Whisper/VAD jimlik kechikishi yo'qoladi)
+        if vocals_wav.exists() {
+            if let Ok(rms) = rms_envelope_wav(&vocals_wav) {
+                let raw: Vec<Option<(i64, i64)>> = segs.iter().map(|s| Some((s.start_ms, s.end_ms))).collect();
+                let refined = align::refine_bounds_rms(&raw, &rms);
+                for (seg, c) in segs.iter_mut().zip(refined) {
+                    if let Some((a, b)) = c {
+                        seg.start_ms = a;
+                        seg.end_ms = b.max(a + 100);
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&vocals_wav);
+        }
         std::fs::write(&full_srt, srt::format(&segs))?;
         std::fs::write(&full_json, serde_json::to_vec(&segs)?)?;
         segs
@@ -602,6 +616,8 @@ async fn process_part(
         bail!("tarjima segmentlari soni mos emas");
     }
     for (t, s) in tsegs.iter_mut().zip(&plan.segs) {
+        t.start_ms = s.start_ms;
+        t.end_ms = s.end_ms;
         t.speaker = s.speaker.clone();
     }
     // ovozni foydalanuvchi o'zi yasab, faylni beradi
@@ -987,6 +1003,8 @@ async fn cut_audio(
     let t = ctx.eng.transcribe(&flac, Some(&p.target_lang), None, |_| {}).await?;
     let texts: Vec<String> = idxs.iter().map(|&k| segs[k].text.clone()).collect();
     let ms = align::cut_points(&t.words, &texts, audio_ms);
+    // Kesilgan har bir TTS bo'lagi boshi/oxiridagi jimlikni olib tashlaymiz — ovoz aynan gap boshida chiqadi
+    let ms = align::refine_bounds(&ms, &pcm, mixdown::SAMPLE_RATE);
     let cuts = ms
         .into_iter()
         .map(|c| c.map(|(a, b)| (mixdown::ms_to_samples(a).min(pcm.len()), mixdown::ms_to_samples(b).min(pcm.len()))))
@@ -1087,17 +1105,17 @@ const SEP_OVERLAP_MS: i64 = 2_000;
 /// SRT'dan oldin: butun audio bo'laklab vokal/fonga ajratiladi va qayta ulanadi.
 /// Whisper va diarizatsiya faqat toza vokalni eshitadi (musiqa, effekt, shovqin yo'q) — gap vaqtlari aniqroq,
 /// demak partlarga kesish va 50/50 ham to'g'ri pauzaga tushadi. Fon saqlanadi (keyin partlarda ishlatiladi).
-async fn clean_voice_for_stt(ctx: &Ctx, p: &mut Project, media_path: &Path, duration_ms: i64, work: &Path) -> Result<PathBuf> {
-    let mp3 = work.join("full_vocals.mp3");
+async fn clean_voice_for_stt(ctx: &Ctx, p: &mut Project, media_path: &Path, duration_ms: i64, work: &Path) -> Result<(PathBuf, PathBuf)> {
+    let flac = work.join("full_vocals.flac");
+    let vocals = work.join("vocals_full.wav");
     let bg_full = work.join(BG_FULL);
-    if mp3.exists() && (bg_full.exists() || !p.keep_background) {
-        return Ok(mp3);
+    if flac.exists() && (bg_full.exists() || !p.keep_background) {
+        return Ok((flac, vocals));
     }
     ctx.update(p, "separate", 0.1);
     let mix = work.join("mix_full.wav");
     media::audio_wav(media_path, &mix, 0, duration_ms + 1_000, 2).await?;
     ctx.check()?;
-    let vocals = work.join("vocals_full.wav");
     let bg_tmp = work.join("background_full.part.wav");
     let (rt, model) = (ctx.runtime_lib.clone(), ctx.model.clone());
     let (emit, pid, cancel) = (ctx.emit.clone(), p.id.clone(), ctx.cancel.clone());
@@ -1123,10 +1141,53 @@ async fn clean_voice_for_stt(ctx: &Ctx, p: &mut Project, media_path: &Path, dura
     if keep_bg {
         std::fs::rename(&bg_tmp, &bg_full)?;
     }
-    // ajratilgan vokal ko'pincha past chiqadi — Whisper past ovozda gapni takrorlab yuboradi: balandlik ko'tariladi
-    media::audio_for_stt_gain(&vocals, &mp3, stt_gain_db(peak)).await?;
-    let _ = std::fs::remove_file(&vocals);
-    Ok(mp3)
+    // ajratilgan vokal ko'pincha past chiqadi — Whisper past ovozda gapni takrorlab yuboradi: balandlik ko'tariladi (FLAC = 0 kechikish)
+    media::audio_for_stt_gain(&vocals, &flac, stt_gain_db(peak)).await?;
+    Ok((flac, vocals))
+}
+
+/// Mono/stereo WAV fayldan 10 ms RMS konvertini xotirani tejab (oqim bilan) hisoblaydi.
+fn rms_envelope_wav(path: &Path) -> Result<Vec<f32>> {
+    let mut rd = hound::WavReader::open(path)?;
+    let spec = rd.spec();
+    let ch = spec.channels.max(1) as usize;
+    let fl = (spec.sample_rate as i64 * align::RMS_FRAME_MS / 1000).max(1) as usize;
+    let max = (1i64 << (spec.bits_per_sample.max(1) - 1)) as f32;
+    let mut rms = Vec::with_capacity(rd.duration() as usize / fl + 1);
+    let mut sum_sq = 0.0f64;
+    let mut count = 0usize;
+    let mut push = |v: f32| {
+        sum_sq += (v as f64) * (v as f64);
+        count += 1;
+        if count == fl {
+            rms.push((sum_sq / fl as f64).sqrt() as f32);
+            sum_sq = 0.0;
+            count = 0;
+        }
+    };
+    match spec.sample_format {
+        hound::SampleFormat::Float => {
+            let mut it = rd.samples::<f32>();
+            while let Some(s) = it.next() {
+                let mut v = s.unwrap_or(0.0);
+                for _ in 1..ch {
+                    v += it.next().and_then(|x| x.ok()).unwrap_or(0.0);
+                }
+                push(v / ch as f32);
+            }
+        }
+        hound::SampleFormat::Int => {
+            let mut it = rd.samples::<i32>();
+            while let Some(s) = it.next() {
+                let mut v = s.unwrap_or(0) as f32 / max;
+                for _ in 1..ch {
+                    v += it.next().and_then(|x| x.ok()).unwrap_or(0) as f32 / max;
+                }
+                push(v / ch as f32);
+            }
+        }
+    }
+    Ok(rms)
 }
 
 /// `mix` (stereo WAV) bo'laklab ajratiladi: har bo'lak oldingisi bilan `overlap` namuna ustma-ust olinadi va vokal

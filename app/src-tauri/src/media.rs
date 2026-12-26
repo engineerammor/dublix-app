@@ -108,10 +108,10 @@ pub async fn audio_for_stt(input: &Path, out: &Path, start_ms: Option<i64>, len_
     ffmpeg(&a.iter().map(String::as_str).collect::<Vec<_>>()).await
 }
 
-/// SRT uchun (toza vokal): balandligi `gain_db` ga ko'tariladi, oxirida cheklagich (kesilish bo'lmaydi).
+/// SRT uchun (toza vokal): balandligi `gain_db` ga ko'tariladi, yo'qotishsiz FLAC (mp3 kechikishi bo'lmaydi).
 pub async fn audio_for_stt_gain(input: &Path, out: &Path, gain_db: f32) -> Result<()> {
     let af = format!("volume={gain_db:.1}dB,alimiter=limit=0.95:level=false");
-    ffmpeg(&["-i", p(input), "-vn", "-af", &af, "-ac", "1", "-ar", "22050", "-c:a", "libmp3lame", "-b:a", "64k", p(out)]).await
+    ffmpeg(&["-i", p(input), "-vn", "-af", &af, "-ac", "1", "-ar", "16000", "-sample_fmt", "s16", "-c:a", "flac", p(out)]).await
 }
 
 /// Bo'lak audiosi: stereo 44.1 kHz WAV (vokal ajratish uchun).

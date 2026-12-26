@@ -119,6 +119,104 @@ pub fn snap_to_silence(cuts: &[Option<(i64, i64)>], pcm: &[f32], rate: u32) -> V
     out
 }
 
+pub const RMS_FRAME_MS: i64 = 10;
+
+/// 10 ms oynalar bo'yicha mono PCM RMS qiymatlari (ovoz boshlanish/tugash chegarasini aniq topish uchun).
+pub fn rms_envelope(pcm: &[f32], rate: u32) -> Vec<f32> {
+    let fl = (rate as i64 * RMS_FRAME_MS / 1000).max(1) as usize;
+    let nfr = pcm.len() / fl;
+    (0..nfr)
+        .map(|i| {
+            let s = &pcm[i * fl..(i + 1) * fl];
+            (s.iter().map(|x| x * x).sum::<f32>() / fl as f32).sqrt()
+        })
+        .collect()
+}
+
+/// Whisper vaqt chegaralarini haqiqiy ovoz boshlanish/tugashiga (10 ms RMS) aniq taqaydi:
+/// - boshida ortiqcha jimlik bo'lsa oldinga surib olib tashlaydi (15 ms yumshoq undosh zaxirasi);
+/// - Whisper biroz kech boshlab so'z ichiga kirib qolgan bo'lsa (<= 150 ms) orqaga qaytib bo'g'inni saqlaydi;
+/// - oxiridagi jimlikni qisqartiradi (25 ms tabiiy tugash); qo'shni gaplar ustma-ust chiqmaydi.
+pub fn refine_bounds_rms(cuts: &[Option<(i64, i64)>], rms: &[f32]) -> Vec<Option<(i64, i64)>> {
+    let nfr = rms.len();
+    if nfr == 0 {
+        return cuts.to_vec();
+    }
+    const ATTACK_MS: i64 = 15;
+    const RELEASE_MS: i64 = 25;
+    const MAX_EXPAND_FR: usize = 15; // 150 ms
+    const MIN_LEN_MS: i64 = 50;
+    let total_ms = nfr as i64 * RMS_FRAME_MS;
+    let ms_to_fr = |ms: i64| ((ms.max(0) / RMS_FRAME_MS) as usize).min(nfr - 1);
+
+    let mut out = cuts.to_vec();
+    let mut prev_end = 0i64;
+    for i in 0..out.len() {
+        let Some((s_ms, e_ms)) = out[i] else { continue };
+        let s_clamped = s_ms.clamp(prev_end, total_ms);
+        let e_clamped = e_ms.clamp(s_clamped, total_ms);
+        if e_clamped <= s_clamped {
+            prev_end = prev_end.max(e_clamped);
+            continue;
+        }
+        let next_start = out[i + 1..].iter().flatten().next().map(|x| x.0).unwrap_or(total_ms).max(e_clamped);
+        let sf = ms_to_fr(s_clamped);
+        let ef = (((e_clamped + RMS_FRAME_MS - 1) / RMS_FRAME_MS) as usize).clamp(sf + 1, nfr);
+        let seg_peak = rms[sf..ef].iter().copied().fold(0.0f32, f32::max);
+        if seg_peak < 0.005 {
+            prev_end = e_clamped;
+            continue;
+        }
+        let th = (seg_peak * 0.06).clamp(0.008, 0.025);
+        let prev_fr = ((prev_end.max(0) / RMS_FRAME_MS) as usize).min(sf);
+        let next_fr = ((next_start.max(0) / RMS_FRAME_MS) as usize).min(nfr);
+
+        let ns = if rms[sf] < th {
+            if let Some(rel) = rms[sf..ef].iter().position(|&v| v >= th) {
+                let onset_ms = (sf + rel) as i64 * RMS_FRAME_MS;
+                (onset_ms - ATTACK_MS).max(s_clamped).min((e_clamped - MIN_LEN_MS).max(s_clamped))
+            } else {
+                s_clamped
+            }
+        } else {
+            let mut f = sf;
+            let limit = sf.saturating_sub(MAX_EXPAND_FR).max(prev_fr);
+            while f > limit && rms[f - 1] >= th {
+                f -= 1;
+            }
+            ((f as i64 * RMS_FRAME_MS) - ATTACK_MS).max(prev_end).min(s_clamped)
+        };
+
+        let ns_fr = ms_to_fr(ns);
+        let last_fr = ef - 1;
+        let ne = if rms[last_fr] < th {
+            if let Some(rel) = rms[ns_fr..ef].iter().rposition(|&v| v >= th) {
+                let off_ms = (ns_fr + rel + 1) as i64 * RMS_FRAME_MS;
+                (off_ms + RELEASE_MS).min(e_clamped).max((ns + MIN_LEN_MS).min(e_clamped))
+            } else {
+                e_clamped
+            }
+        } else {
+            let mut f = ef;
+            let limit = (ef + MAX_EXPAND_FR).min(next_fr).min(nfr);
+            while f < limit && rms[f] >= th {
+                f += 1;
+            }
+            ((f as i64 * RMS_FRAME_MS) + RELEASE_MS).min(next_start).min(total_ms).max(e_clamped)
+        };
+
+        let ne = ne.max(ns + 1).min(total_ms);
+        out[i] = Some((ns, ne));
+        prev_end = ne;
+    }
+    out
+}
+
+pub fn refine_bounds(cuts: &[Option<(i64, i64)>], pcm: &[f32], rate: u32) -> Vec<Option<(i64, i64)>> {
+    let rms = rms_envelope(pcm, rate);
+    refine_bounds_rms(cuts, &rms)
+}
+
 /// O'xshashlik 0..1 (Levenshtein masofasi asosida).
 pub fn similarity(a: &str, b: &str) -> f64 {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
@@ -435,5 +533,22 @@ mod tests {
     #[test]
     fn empty_inputs() {
         assert_eq!(cut_points(&[], &["a".into()], 1000), vec![None]);
+    }
+
+    #[test]
+    fn refine_bounds_trims_leading_silence_and_recovers_late_onset() {
+        // 3 s audio @ 1000 Hz: ovoz 400..900 ms va 1500..2200 ms
+        let pcm: Vec<f32> = (0..3000)
+            .map(|i| if (400..900).contains(&i) || (1500..2200).contains(&i) { 0.4 } else { 0.0 })
+            .collect();
+        // 1-gap: Whisper 300 ms erta boshlagan (100..1100); 2-gap: Whisper 60 ms kech boshlagan (1560..2400)
+        let out = refine_bounds(&[Some((100, 1100)), Some((1560, 2400))], &pcm, 1000);
+        let (a0, b0) = out[0].unwrap();
+        let (a1, b1) = out[1].unwrap();
+        assert!((380..=405).contains(&a0), "1-gap boshi jimlikdan tozalanmadi: {a0}");
+        assert!((900..=935).contains(&b0), "1-gap oxiri: {b0}");
+        assert!((1480..=1505).contains(&a1), "2-gap kech boshlanish tuzatilmadi: {a1}");
+        assert!((2200..=2235).contains(&b1), "2-gap oxiri: {b1}");
+        assert!(a1 >= b0);
     }
 }
